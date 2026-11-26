@@ -1,0 +1,533 @@
+-- Troll hub v3 — ОДИН КОД, ОДИН СКРИПТ
+-- Вставь как обычный Script в ServerScriptService. Всё остальное
+-- (меню у игрока + сохранение музыки) код делает сам.
+-- (Если вставишь как LocalScript — меню тоже заработает,
+--  но сохранение музыки между заходами работать не будет.)
+
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+---------------------------------------------------------------------
+-- СЕРВЕР: хранит сохранённую музыку
+---------------------------------------------------------------------
+local function serverMain()
+	local DataStoreService = game:GetService("DataStoreService")
+	local store = DataStoreService:GetDataStore("TrollHubMusic_v1")
+
+	local remote = Instance.new("RemoteFunction")
+	remote.Name = "TrollHubSave"
+	remote.Parent = ReplicatedStorage
+
+	-- Выдаём каждому игроку копию ЭТОГО ЖЕ скрипта, которая работает у него на экране
+	local Players = game:GetService("Players")
+	local function giveClientCopy(plr)
+		local pg = plr:WaitForChild("PlayerGui")
+		if pg:FindFirstChild("TrollHubClient") then
+			return
+		end
+		local copy = script:Clone()
+		copy.Name = "TrollHubClient"
+		copy.RunContext = Enum.RunContext.Client
+		copy.Enabled = true
+		copy.Parent = pg
+	end
+	Players.PlayerAdded:Connect(giveClientCopy)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		task.spawn(giveClientCopy, plr)
+	end
+
+	remote.OnServerInvoke = function(player, action, data)
+		local key = "u_" .. player.UserId
+		if action == "load" then
+			local ok, res = pcall(function()
+				return store:GetAsync(key)
+			end)
+			if ok and type(res) == "table" then
+				return res
+			end
+			return {}
+		elseif action == "save" then
+			if type(data) ~= "table" then
+				return false
+			end
+			local clean = {}
+			for i, t in ipairs(data) do
+				if i > 100 then
+					break
+				end
+				if type(t) == "table" and string.match(tostring(t.id), "^%d+$") then
+					table.insert(clean, {
+						name = string.sub(tostring(t.name), 1, 40),
+						id = tostring(t.id),
+						tag = string.sub(tostring(t.tag), 1, 12),
+					})
+				end
+			end
+			local ok = pcall(function()
+				store:SetAsync(key, clean)
+			end)
+			return ok
+		end
+		return false
+	end
+end
+
+---------------------------------------------------------------------
+-- КЛИЕНТ: меню
+---------------------------------------------------------------------
+local function clientMain()
+	local Players = game:GetService("Players")
+	local SoundService = game:GetService("SoundService")
+	local TweenService = game:GetService("TweenService")
+	local UserInputService = game:GetService("UserInputService")
+
+	local player = Players.LocalPlayer
+	local playerGui = player:WaitForChild("PlayerGui")
+
+	-- НАСТРОЙКИ
+	local WIDTH = 0.6   -- 60% ширины экрана
+	local HEIGHT = 0.75 -- высота меню
+	local TAGS = {"Все", "Фонк", "Чилл", "Мемы", "Весёлое", "Другое"}
+
+	-- РЕКОМЕНДАЦИИ (ID — строки). Можно добавлять свои.
+	local recs = {
+		{name = "Chill Jazz", id = "1845341094", tag = "Чилл"},
+		{name = "Lo-fi Chill A", id = "9043887091", tag = "Чилл"},
+		{name = "Gymnopedie No. 1", id = "9045766377", tag = "Чилл"},
+		{name = "Dreamy Twilight (lofi)", id = "140511755680557", tag = "Чилл"},
+		{name = "Moonbeam Coffee (lofi)", id = "140400330492674", tag = "Чилл"},
+		{name = "Toma Funk Phonk", id = "129098116998483", tag = "Фонк"},
+		{name = "Chill Phonk (DAMAS)", id = "136974179670066", tag = "Фонк"},
+		{name = "Desprezo (Phonk)", id = "140667339171815", tag = "Фонк"},
+		{name = "Festival Phonk", id = "80059228606274", tag = "Фонк"},
+		{name = "Toca Toca", id = "88378288910365", tag = "Фонк"},
+		{name = "Loud Ooooh", id = "4551648646", tag = "Мемы"},
+		{name = "FUS RO DAH", id = "130776150", tag = "Мемы"},
+		{name = "Nightmare Music", id = "6991661856", tag = "Мемы"},
+		{name = "Happy Adventure", id = "9047876673", tag = "Весёлое"},
+		{name = "Happy Song", id = "1843404009", tag = "Весёлое"},
+		{name = "8 Bit Beats", id = "9048375035", tag = "Весёлое"},
+		{name = "Town Talk", id = "1845756489", tag = "Другое"},
+		{name = "Gothic", id = "139488665764275", tag = "Другое"},
+	}
+
+	local saved = {}
+	local currentTab = "rec"
+	local currentTag = "Все"
+
+	local remote = nil -- найдётся позже, меню не ждёт сервер
+
+	-- помощники
+	local function make(class, props, parent)
+		local obj = Instance.new(class)
+		for k, v in pairs(props) do
+			obj[k] = v
+		end
+		obj.Parent = parent
+		return obj
+	end
+
+	local function glass(frame, radius)
+		make("UICorner", {CornerRadius = UDim.new(radius or 0.15, 0)}, frame)
+		make("UIStroke", {
+			Color = Color3.new(1, 1, 1),
+			Transparency = 0.55,
+			Thickness = 1.5,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}, frame)
+		make("UIGradient", {
+			Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.1),
+				NumberSequenceKeypoint.new(1, 0.5),
+			}),
+			Rotation = 45,
+		}, frame)
+	end
+
+	local function label(parent, text, pos, size, color)
+		return make("TextLabel", {
+			BackgroundTransparency = 1,
+			Text = text,
+			TextScaled = true,
+			Font = Enum.Font.GothamBold,
+			TextColor3 = color or Color3.new(1, 1, 1),
+			Position = pos,
+			Size = size,
+		}, parent)
+	end
+
+	local function button(parent, text, pos, size)
+		local b = make("TextButton", {
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = 0.8,
+			Text = text,
+			TextScaled = true,
+			Font = Enum.Font.GothamBold,
+			TextColor3 = Color3.new(1, 1, 1),
+			Position = pos,
+			Size = size,
+		}, parent)
+		glass(b, 0.3)
+		return b
+	end
+
+	local function textbox(parent, placeholder, pos, size)
+		local t = make("TextBox", {
+			PlaceholderText = placeholder,
+			Text = "",
+			ClearTextOnFocus = false,
+			TextScaled = true,
+			Font = Enum.Font.Gotham,
+			TextColor3 = Color3.new(1, 1, 1),
+			PlaceholderColor3 = Color3.fromRGB(200, 200, 210),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = 0.85,
+			Position = pos,
+			Size = size,
+		}, parent)
+		glass(t, 0.3)
+		return t
+	end
+
+	-- GUI
+	local gui = make("ScreenGui", {
+		Name = "TrollHub",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, playerGui)
+
+	local mini = make("TextButton", {
+		Name = "Mini",
+		Text = "T",
+		TextScaled = true,
+		Font = Enum.Font.GothamBlack,
+		TextColor3 = Color3.new(1, 1, 1),
+		BackgroundColor3 = Color3.fromRGB(30, 30, 40),
+		BackgroundTransparency = 0.35,
+		Position = UDim2.new(0.02, 0, 0.3, 0),
+		Size = UDim2.fromOffset(56, 56),
+	}, gui)
+	glass(mini, 0.5)
+
+	local main = make("Frame", {
+		Name = "Main",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(WIDTH, HEIGHT),
+		BackgroundColor3 = Color3.fromRGB(25, 25, 35),
+		BackgroundTransparency = 0.35,
+		Visible = false,
+	}, gui)
+	glass(main, 0.06)
+
+	label(main, "Troll hub", UDim2.fromScale(0.04, 0.015), UDim2.fromScale(0.5, 0.065))
+	local closeBtn = button(main, "—", UDim2.fromScale(0.88, 0.015), UDim2.fromScale(0.08, 0.065))
+
+	-- вкладки
+	local tabRec = button(main, "Рекомендации", UDim2.fromScale(0.04, 0.095), UDim2.fromScale(0.45, 0.065))
+	local tabSaved = button(main, "★ Моё", UDim2.fromScale(0.51, 0.095), UDim2.fromScale(0.45, 0.065))
+
+	local search = textbox(main, "Поиск музыки...", UDim2.fromScale(0.04, 0.18), UDim2.fromScale(0.92, 0.065))
+
+	local chips = make("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Position = UDim2.fromScale(0.04, 0.26),
+		Size = UDim2.fromScale(0.92, 0.065),
+		ScrollBarThickness = 0,
+		AutomaticCanvasSize = Enum.AutomaticSize.X,
+		CanvasSize = UDim2.new(),
+		ScrollingDirection = Enum.ScrollingDirection.X,
+	}, main)
+	make("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6)}, chips)
+
+	local list = make("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Position = UDim2.fromScale(0.04, 0.35),
+		Size = UDim2.fromScale(0.92, 0.33),
+		ScrollBarThickness = 4,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
+	}, main)
+	make("UIListLayout", {Padding = UDim.new(0, 6)}, list)
+
+	local idBox = textbox(main, "ID музыки", UDim2.fromScale(0.04, 0.7), UDim2.fromScale(0.38, 0.075))
+	local playBtn = button(main, "▶", UDim2.fromScale(0.44, 0.7), UDim2.fromScale(0.1, 0.075))
+	local stopBtn = button(main, "■", UDim2.fromScale(0.56, 0.7), UDim2.fromScale(0.1, 0.075))
+	local saveBtn = button(main, "★ Сохранить", UDim2.fromScale(0.68, 0.7), UDim2.fromScale(0.28, 0.075))
+
+	local status = label(main, "Выбери трек или введи ID",
+		UDim2.fromScale(0.04, 0.79), UDim2.fromScale(0.92, 0.06), Color3.fromRGB(220, 220, 230))
+	status.Font = Enum.Font.Gotham
+
+	local volLabel = label(main, "Громкость", UDim2.fromScale(0.04, 0.87), UDim2.fromScale(0.22, 0.06),
+		Color3.fromRGB(220, 220, 230))
+	volLabel.Font = Enum.Font.Gotham
+	local volBar = make("Frame", {
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.8,
+		Position = UDim2.fromScale(0.3, 0.895),
+		Size = UDim2.fromScale(0.66, 0.025),
+	}, main)
+	make("UICorner", {CornerRadius = UDim.new(1, 0)}, volBar)
+	local volFill = make("Frame", {
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.2,
+		Size = UDim2.fromScale(0.5, 1),
+	}, volBar)
+	make("UICorner", {CornerRadius = UDim.new(1, 0)}, volFill)
+
+	-- музыка
+	local sound = make("Sound", {Name = "TrollHubSound", Volume = 0.5, Looped = true}, SoundService)
+
+	local function playId(id)
+		id = tostring(id)
+		if not string.match(id, "^%d+$") then
+			status.Text = "Неверный ID"
+			return
+		end
+		sound:Stop()
+		sound.SoundId = "rbxassetid://" .. id
+		status.Text = "Загрузка..."
+		sound:Play()
+		local t = 0
+		while not sound.IsLoaded and t < 5 do
+			t += task.wait(0.1)
+		end
+		if sound.IsLoaded and sound.TimeLength > 0 then
+			status.Text = "Играет: " .. id
+		else
+			status.Text = "Не загрузилось (ID приватный/удалён) — выбери другой"
+			sound:Stop()
+		end
+	end
+
+	-- сохранение
+	local function findSaved(id)
+		for i, t in ipairs(saved) do
+			if t.id == id then
+				return i
+			end
+		end
+		return nil
+	end
+
+	local render
+
+	local function persist()
+		if not remote then
+			status.Text = "Нет серверного скрипта — сохранится только до выхода"
+			return
+		end
+		task.spawn(function()
+			local ok, res = pcall(function()
+				return remote:InvokeServer("save", saved)
+			end)
+			if ok and res then
+				status.Text = "Сохранено ★"
+			else
+				status.Text = "Не удалось сохранить (включи API Services в Studio)"
+			end
+		end)
+	end
+
+	local function toggleSave(track)
+		local idx = findSaved(track.id)
+		if idx then
+			table.remove(saved, idx)
+		else
+			table.insert(saved, {name = track.name, id = track.id, tag = track.tag})
+		end
+		persist()
+		render()
+	end
+
+	-- список
+	local function getItems()
+		local q = string.lower(search.Text)
+		local source = {}
+		if q ~= "" then
+			-- поиск идёт по рекомендациям И по сохранённым
+			local seen = {}
+			for _, t in ipairs(recs) do
+				seen[t.id] = true
+				table.insert(source, t)
+			end
+			for _, t in ipairs(saved) do
+				if not seen[t.id] then
+					table.insert(source, t)
+				end
+			end
+		elseif currentTab == "rec" then
+			source = recs
+		else
+			source = saved
+		end
+
+		local result = {}
+		for _, t in ipairs(source) do
+			local okTag = (currentTag == "Все") or (t.tag == currentTag)
+			local hay = string.lower(t.name .. " " .. t.tag .. " " .. t.id)
+			local okText = (q == "") or (string.find(hay, q, 1, true) ~= nil)
+			if okTag and okText then
+				table.insert(result, t)
+			end
+		end
+		return result
+	end
+
+	render = function()
+		for _, c in ipairs(list:GetChildren()) do
+			if c:IsA("Frame") or c:IsA("TextLabel") then
+				c:Destroy()
+			end
+		end
+		local items = getItems()
+		for _, track in ipairs(items) do
+			local row = make("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, -8, 0, 40)}, list)
+			local nameBtn = button(row, track.name .. "  [" .. track.tag .. "]",
+				UDim2.fromScale(0, 0), UDim2.fromScale(0.8, 1))
+			local star = button(row, findSaved(track.id) and "★" or "☆",
+				UDim2.fromScale(0.82, 0), UDim2.fromScale(0.18, 1))
+			nameBtn.MouseButton1Click:Connect(function()
+				idBox.Text = track.id
+				playId(track.id)
+			end)
+			star.MouseButton1Click:Connect(function()
+				toggleSave(track)
+			end)
+		end
+		if #items == 0 then
+			local text = (currentTab == "saved" and search.Text == "")
+				and "Пока пусто. Нажми ☆ у трека или «★ Сохранить»"
+				or "Ничего не найдено"
+			local l = label(list, text, UDim2.new(), UDim2.new(1, -8, 0, 50), Color3.fromRGB(220, 220, 230))
+			l.Font = Enum.Font.Gotham
+		end
+	end
+
+	-- вкладки и критерии
+	local function updateTabs()
+		tabRec.BackgroundTransparency = (currentTab == "rec") and 0.4 or 0.85
+		tabSaved.BackgroundTransparency = (currentTab == "saved") and 0.4 or 0.85
+	end
+	tabRec.MouseButton1Click:Connect(function()
+		currentTab = "rec"
+		updateTabs()
+		render()
+	end)
+	tabSaved.MouseButton1Click:Connect(function()
+		currentTab = "saved"
+		updateTabs()
+		render()
+	end)
+
+	local chipButtons = {}
+	local function updateChips()
+		for tag, b in pairs(chipButtons) do
+			b.BackgroundTransparency = (tag == currentTag) and 0.4 or 0.85
+		end
+	end
+	for _, tag in ipairs(TAGS) do
+		local b = button(chips, tag, UDim2.new(), UDim2.new(0, 90, 1, 0))
+		chipButtons[tag] = b
+		b.MouseButton1Click:Connect(function()
+			currentTag = tag
+			updateChips()
+			render()
+		end)
+	end
+
+	search:GetPropertyChangedSignal("Text"):Connect(render)
+
+	playBtn.MouseButton1Click:Connect(function()
+		playId(idBox.Text)
+	end)
+	stopBtn.MouseButton1Click:Connect(function()
+		sound:Stop()
+		status.Text = "Остановлено"
+	end)
+	saveBtn.MouseButton1Click:Connect(function()
+		local id = idBox.Text
+		if not string.match(id, "^%d+$") then
+			status.Text = "Сначала введи ID"
+			return
+		end
+		if findSaved(id) then
+			status.Text = "Уже сохранено ★"
+			return
+		end
+		local name = (search.Text ~= "") and search.Text or ("ID " .. id)
+		local tag = (currentTag == "Все") and "Другое" or currentTag
+		table.insert(saved, {name = name, id = id, tag = tag})
+		persist()
+		render()
+	end)
+
+	-- громкость
+	local draggingVol = false
+	local function setVol(x)
+		local rel = math.clamp((x - volBar.AbsolutePosition.X) / volBar.AbsoluteSize.X, 0, 1)
+		volFill.Size = UDim2.fromScale(rel, 1)
+		sound.Volume = rel
+	end
+	volBar.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			draggingVol = true
+			setVol(i.Position.X)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(i)
+		if draggingVol and (i.UserInputType == Enum.UserInputType.MouseMovement
+			or i.UserInputType == Enum.UserInputType.Touch) then
+			setVol(i.Position.X)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			draggingVol = false
+		end
+	end)
+
+	-- открыть / закрыть
+	mini.MouseButton1Click:Connect(function()
+		mini.Visible = false
+		main.Visible = true
+		main.Size = UDim2.fromScale(WIDTH * 0.8, HEIGHT * 0.8)
+		TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quad),
+			{Size = UDim2.fromScale(WIDTH, HEIGHT)}):Play()
+	end)
+	closeBtn.MouseButton1Click:Connect(function()
+		main.Visible = false
+		mini.Visible = true
+	end)
+
+	updateTabs()
+	updateChips()
+	render()
+
+	-- ищем сервер в фоне и загружаем сохранённые треки
+	task.spawn(function()
+		remote = ReplicatedStorage:WaitForChild("TrollHubSave", 15)
+		if not remote then
+			status.Text = "Сохранение между заходами недоступно (скрипт не в ServerScriptService)"
+			return
+		end
+		local ok, res = pcall(function()
+			return remote:InvokeServer("load")
+		end)
+		if ok and type(res) == "table" then
+			saved = res
+			render()
+		end
+	end)
+end
+
+---------------------------------------------------------------------
+if RunService:IsServer() then
+	serverMain()
+else
+	clientMain()
+end
